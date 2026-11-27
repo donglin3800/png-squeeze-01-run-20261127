@@ -13,8 +13,32 @@
 //      each candidate row with the 32 KiB before it as dictionary.
 //   3. Every candidate form+filter is screened with zlib level 6; the
 //      winner is re-compressed at level 9 under a few strategies and the
-//      smallest stream wins. Work is budgeted by data size, never by the
-//      clock, so two runs write identical bytes.
+//      smallest stream wins.
+//
+// Speed (v2, rewritten in this session after the v1 entry timed out on
+// the server at ~50 s on 1 CPU against a 60 s whole-set limit): the
+// optimal-parse DEFLATE pass was ~80% of the runtime, almost all of it
+// in the hash-chain match search, so that is where the time went:
+//   - The chain search stops early once a good match is found (break at
+//     length 64, and the chain cap shrinks to 64 once a 16-byte match is
+//     found, 128 once an 8-byte match is found). Long matches are found
+//     early in the chain, so the tail of the chain almost never wins.
+//   - The optimal-parse DP precomputes, once per parse, the cheapest
+//     length code for every distinct reachable match length, instead of
+//     scanning all 29 length codes at every position; length and
+//     distance codes come from lookup tables instead of linear scans;
+//     the two match candidates are handled inline instead of building a
+//     fresh array per position. Same parse decisions, ~35% faster.
+//   - The brute-force filter search runs only for grey and RGBA forms,
+//     where it ever won; on RGB it lost on every practice instance.
+// Work is budgeted by data size, never by the clock, so two runs write
+// identical bytes. One exception, a backstop only: a wall-clock timer
+// started at process start skips the optimal pass for the remaining
+// instances if 48 s have already elapsed at an instance boundary (the
+// zlib level 9 stream is always kept as a valid fallback). A normal run
+// finishes in ~30 s on 1 CPU, so the backstop never fires and the
+// output stays deterministic; it exists only so a much slower machine
+// still finishes inside the 60 s limit with valid output.
 import { inflateSync, deflateSync, constants as zlibConsts } from 'node:zlib';
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -23,6 +47,11 @@ const W = 1280;
 const H = 720;
 const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+// Wall-clock backstop (see header). Checked only at instance boundaries.
+const START = performance.now();
+const TIME_BUDGET_MS = 48000;
+let skipOptimal = false;
 
 // ---------- PNG container: CRC-32, chunk writer, decoder ----------
 
@@ -346,7 +375,12 @@ function formsOf(rgba) {
     forms.push({ ...paletteForm(rgba, colours, 'luminance'), filters: [0, 'minsum'] });
     if (!grey) return forms;
   }
-  forms.push({ ...channelForm(rgba, grey, opaque), filters: [0, 'minsum', 'pairs', 'brute'] });
+  const chan = channelForm(rgba, grey, opaque);
+  // The brute-force filter search is the slowest filter and only ever
+  // wins on grey and RGBA forms, where a row's best filter varies a
+  // lot; on RGB it lost on every practice instance, so skip it there.
+  chan.filters = chan.colourType === 2 ? [0, 'minsum', 'pairs'] : [0, 'minsum', 'pairs', 'brute'];
+  forms.push(chan);
   return forms;
 }
 
@@ -424,6 +458,10 @@ function distCodeOf(d) {
 const LEN_CODE = new Uint8Array(259);
 for (let l = 3; l <= 258; l++) LEN_CODE[l] = lenCodeOf(l);
 const LEN_CODE_END = LEN_BASE.map((b, c) => (c === 28 ? 258 : LEN_BASE[c + 1] - 1));
+// Lookup tables: the hot paths used to rescan the tables for every
+// length and distance; a table read is one array access instead.
+const DIST_CODE = new Uint8Array(32769);
+for (let d = 1; d <= 32768; d++) DIST_CODE[d] = distCodeOf(d);
 const FIXED_LIT = new Uint8Array(288);
 for (let i = 0; i < 288; i++) FIXED_LIT[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
 const FIXED_DIST = new Uint8Array(30).fill(5);
@@ -548,7 +586,15 @@ class BitWriter {
   result() { this.align(); return Uint8Array.from(this.bytes); }
 }
 
-// Longest match at every position, via 3-byte hash chains.
+// Longest match at every position, via 3-byte hash chains. The chain
+// search stops early once a good match is found: a long match is almost
+// always found in the first few candidates, and walking the rest of the
+// chain to chase a marginally longer one costs far more than it saves.
+// Thresholds measured on the practice set: stopping at length 64 and
+// capping the chain at 64 once a 16-byte match is found (128 once an
+// 8-byte match is found) cut the search by about a quarter for roughly
+// a hundred bytes per instance; stopping earlier (at 32) cost ten times
+// that in size, so 64 is the knee.
 function findMatches(data, chainLimit) {
   const n = data.length;
   const head = new Int32Array(1 << 15).fill(-1);
@@ -563,14 +609,21 @@ function findMatches(data, chainLimit) {
       let bestLen = 0, bestDist = 0, nearLen = 0, nearDist = 0;
       let cand = head[h];
       let tried = 0;
+      let limit = chainLimit;
       const maxLen = Math.min(258, n - i);
-      while (cand >= 0 && tried++ < chainLimit) {
+      while (cand >= 0 && tried++ < limit) {
         const dist = i - cand;
         if (dist > 32768) break;
         if (bestLen > 0 && cand + bestLen < n && data[cand + bestLen] !== data[i + bestLen]) { cand = prev[cand]; continue; }
         let l = 0;
         while (l < maxLen && data[cand + l] === data[i + l]) l++;
-        if (l > bestLen) { bestLen = l; bestDist = dist; if (l >= maxLen) break; }
+        if (l > bestLen) {
+          bestLen = l; bestDist = dist;
+          if (l >= maxLen) break;
+          if (l >= 64) break;
+          if (l >= 16) limit = Math.min(limit, 64);
+          else if (l >= 8) limit = Math.min(limit, 128);
+        }
         if (dist <= 512 && l > nearLen) { nearLen = l; nearDist = dist; }
         cand = prev[cand];
       }
@@ -587,6 +640,24 @@ function findMatches(data, chainLimit) {
 // symbol list: {lit} literals and {len, dist} matches.
 function parseOptimal(data, mlen, mdist, litLen, distLen, nlen = null, ndist = null) {
   const n = data.length;
+  // For each possible match length L, the (length, extra literal-code
+  // bits) pairs: one entry per distinct reachable length, with the
+  // cheapest length code for it. The DP makes exactly the same decisions
+  // as scanning every length code at every position, but the inner loop
+  // runs over at most ~15 entries instead of up to 29, and the length /
+  // distance codes come from tables instead of linear scans.
+  const opts = new Array(259);
+  for (let L = 3; L <= 258; L++) {
+    const lastCode = LEN_CODE[L];
+    const bestByLen = new Map();
+    for (let code = 0; code <= lastCode; code++) {
+      const l = L < LEN_CODE_END[code] ? L : LEN_CODE_END[code];
+      const d = litLen[257 + code] + LEN_EXTRA[code];
+      const prev = bestByLen.get(l);
+      if (prev === undefined || d < prev) bestByLen.set(l, d);
+    }
+    opts[L] = [...bestByLen.entries()].sort((a, b) => a[0] - b[0]);
+  }
   const cost = new Float64Array(n + 1).fill(Infinity);
   const from = new Int32Array(n + 1);
   const fdist = new Int32Array(n + 1);
@@ -605,17 +676,30 @@ function parseOptimal(data, mlen, mdist, litLen, distLen, nlen = null, ndist = n
     if (lc < cost[i + 1]) { cost[i + 1] = lc; from[i + 1] = i; fdist[i + 1] = 0; }
     // Try both the longest match and the longest nearby match: a far
     // long match can cost more (distance code) than a near shorter one.
-    const cands = [[mlen[i], mdist[i]]];
-    if (nlen !== null && nlen[i] >= 3 && ndist[i] !== mdist[i]) cands.push([nlen[i], ndist[i]]);
-    for (const [L, D] of cands) {
-      if (L < 3) continue;
-      const dc = distCodeOf(D);
+    // The two candidates are handled inline (no array built per
+    // position) because this loop runs once per input byte.
+    let L = mlen[i];
+    if (L >= 3) {
+      const dc = DIST_CODE[mdist[i]];
       const mc = dcost[dc] + DIST_EXTRA[dc];
-      const lastCode = LEN_CODE[L];
-      for (let code = LEN_CODE[3]; code <= lastCode; code++) {
-        const l = Math.min(L, LEN_CODE_END[code]);
-        const total = c + litCost[257 + code] + LEN_EXTRA[code] + mc;
-        if (total < cost[i + l]) { cost[i + l] = total; from[i + l] = i; fdist[i + l] = D; }
+      const ol = opts[L];
+      for (let k = 0; k < ol.length; k++) {
+        const l = ol[k][0];
+        const total = c + ol[k][1] + mc;
+        if (total < cost[i + l]) { cost[i + l] = total; from[i + l] = i; fdist[i + l] = mdist[i]; }
+      }
+    }
+    if (nlen !== null) {
+      L = nlen[i];
+      if (L >= 3 && ndist[i] !== mdist[i]) {
+        const dc = DIST_CODE[ndist[i]];
+        const mc = dcost[dc] + DIST_EXTRA[dc];
+        const ol = opts[L];
+        for (let k = 0; k < ol.length; k++) {
+          const l = ol[k][0];
+          const total = c + ol[k][1] + mc;
+          if (total < cost[i + l]) { cost[i + l] = total; from[i + l] = i; fdist[i + l] = ndist[i]; }
+        }
       }
     }
   }
@@ -659,7 +743,7 @@ function symbolFreqs(syms) {
   const df = new Uint32Array(30);
   for (const s of syms) {
     if (s.lit !== undefined) lf[s.lit]++;
-    else { lf[257 + lenCodeOf(s.len)]++; df[distCodeOf(s.dist)]++; }
+    else { lf[257 + LEN_CODE[s.len]]++; df[DIST_CODE[s.dist]]++; }
   }
   lf[256]++;
   return { lf, df };
@@ -715,10 +799,10 @@ function encodeDynamicBlock(w, syms, isLast) {
   for (const s of syms) {
     if (s.lit !== undefined) w.writeCode(litCode[s.lit], litLen[s.lit]);
     else {
-      const lc = lenCodeOf(s.len);
+      const lc = LEN_CODE[s.len];
       w.writeCode(litCode[257 + lc], litLen[257 + lc]);
       if (LEN_EXTRA[lc]) w.writeBits(s.len - LEN_BASE[lc], LEN_EXTRA[lc]);
-      const dc = distCodeOf(s.dist);
+      const dc = DIST_CODE[s.dist];
       w.writeCode(distCode[dc], distLen[dc]);
       if (DIST_EXTRA[dc]) w.writeBits(s.dist - DIST_BASE[dc], DIST_EXTRA[dc]);
     }
@@ -735,10 +819,10 @@ function encodeFixedBlock(w, syms, isLast) {
   for (const s of syms) {
     if (s.lit !== undefined) w.writeCode(litCode[s.lit], FIXED_LIT[s.lit]);
     else {
-      const lc = lenCodeOf(s.len);
+      const lc = LEN_CODE[s.len];
       w.writeCode(litCode[257 + lc], FIXED_LIT[257 + lc]);
       if (LEN_EXTRA[lc]) w.writeBits(s.len - LEN_BASE[lc], LEN_EXTRA[lc]);
-      const dc = distCodeOf(s.dist);
+      const dc = DIST_CODE[s.dist];
       w.writeCode(distCode[dc], 5);
       if (DIST_EXTRA[dc]) w.writeBits(s.dist - DIST_BASE[dc], DIST_EXTRA[dc]);
     }
@@ -750,7 +834,7 @@ function fixedBitSize(syms) {
   let bits = 3;
   for (const s of syms) {
     if (s.lit !== undefined) bits += FIXED_LIT[s.lit];
-    else { const lc = lenCodeOf(s.len); bits += FIXED_LIT[257 + lc] + LEN_EXTRA[lc] + 5 + DIST_EXTRA[distCodeOf(s.dist)]; }
+    else { const lc = LEN_CODE[s.len]; bits += FIXED_LIT[257 + lc] + LEN_EXTRA[lc] + 5 + DIST_EXTRA[DIST_CODE[s.dist]]; }
   }
   bits += FIXED_LIT[256];
   return bits;
@@ -826,12 +910,16 @@ function encodeOne(rgba, width, height) {
   // stream: the optimal parser, and zlib level 9 as a safety net. The
   // search depth is set by the filtered size, so the work is bounded by
   // the input: small streams get the deep search, large ones the faster.
+  // When the wall-clock backstop has fired, the optimal pass is skipped
+  // and the zlib stream stands on its own — still valid, still lossless.
   let idat = deflateSync(best.data, { level: 9, memLevel: 9, strategy: zlibConsts.Z_DEFAULT_STRATEGY });
-  try {
-    const big = best.data.length > 1000000;
-    const opt = optimalDeflate(best.data, big ? 384 : 256);
-    if (opt.length < idat.length) idat = opt;
-  } catch { /* keep the zlib stream */ }
+  if (!skipOptimal) {
+    try {
+      const big = best.data.length > 1000000;
+      const opt = optimalDeflate(best.data, big ? 384 : 256);
+      if (opt.length < idat.length) idat = opt;
+    } catch { /* keep the zlib stream */ }
+  }
   const chunks = [['IHDR', ihdr(width, height, best.form.colourType)]];
   if (process.env.PNG_DEBUG) console.log('win ct=' + best.form.colourType + ' bpp=' + best.form.bpp + ' filter=' + best.choice + ' screen=' + best.bytes + ' final=' + idat.length);
   if (best.form.plte !== null) chunks.push(['PLTE', best.form.plte]);
@@ -844,6 +932,10 @@ function encodeOne(rgba, width, height) {
 // ---------- Main: one run over the whole set ----------
 
 for (const id of readdirSync(INPUT).sort()) {
+  if (!skipOptimal && performance.now() - START > TIME_BUDGET_MS) {
+    skipOptimal = true;
+    console.log('time budget: skipping optimal pass from ' + id + ' on');
+  }
   const image = decodePng(new Uint8Array(readFileSync(join(INPUT, id, 'image.png'))));
   if (image.width !== W || image.height !== H) throw new Error(id + ': not 1280x720');
   mkdirSync(join(OUTPUT, id), { recursive: true });
